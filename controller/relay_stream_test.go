@@ -17,7 +17,9 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
+	"github.com/QuantumNous/new-api/relay/channel/gemini"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -167,6 +169,86 @@ func TestRelayKeepAliveAcrossUpstreamRetries(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(body), "data: ok\n\n")
 	require.Equal(t, int32(2), attempts.Load())
+}
+
+// A native Gemini stream gets keep-alives while the upstream is silent, both
+// before and after the upstream sends its headers. Google's GenAI SDKs fail on
+// SSE comment lines but skip blank lines, so the keep-alive is an empty frame.
+func TestRelayKeepAliveForNativeGeminiStream(t *testing.T) {
+	settings := operation_setting.GetGeneralSetting()
+	previousEnabled, previousInterval := settings.PingIntervalEnabled, settings.PingIntervalSeconds
+	previousTimeout := constant.StreamingTimeout
+	settings.PingIntervalEnabled, settings.PingIntervalSeconds = true, 1
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() {
+		settings.PingIntervalEnabled, settings.PingIntervalSeconds = previousEnabled, previousInterval
+		constant.StreamingTimeout = previousTimeout
+	})
+	service.InitHttpClient()
+	const chunk = `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP","index":0}],"modelVersion":"gemini-test"}`
+	for _, test := range []struct {
+		name         string
+		headersFirst bool
+	}{
+		{name: "silent before upstream headers", headersFirst: false},
+		{name: "silent after upstream headers", headersFirst: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				if test.headersFirst {
+					w.WriteHeader(http.StatusOK)
+					w.(http.Flusher).Flush()
+				}
+				select {
+				case <-release:
+					_, _ = io.WriteString(w, chunk+"\n\n")
+				case <-r.Context().Done():
+				}
+			}))
+			defer upstream.Close()
+			engine := gin.New()
+			engine.POST("/v1beta/models/*path", func(c *gin.Context) {
+				info := &relaycommon.RelayInfo{
+					IsStream:    true,
+					RelayMode:   relayconstant.RelayModeGemini,
+					RelayFormat: types.RelayFormatGemini,
+					StartTime:   time.Now(),
+					ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: upstream.URL, UpstreamModelName: "gemini-test"},
+				}
+				adaptor := &gemini.Adaptor{}
+				adaptor.Init(info)
+				response, err := adaptor.DoRequest(c, info, strings.NewReader("{}"))
+				if !assert.NoError(t, err) {
+					return
+				}
+				_, apiErr := adaptor.DoResponse(c, response.(*http.Response), info)
+				assert.Nil(t, apiErr)
+			})
+			gateway := httptest.NewServer(engine)
+			defer gateway.Close()
+			defer releaseOnce.Do(func() { close(release) })
+			client := &http.Client{Timeout: 4 * time.Second}
+			response, err := client.Post(gateway.URL+"/v1beta/models/gemini-test:streamGenerateContent?alt=sse", "application/json", strings.NewReader("{}"))
+			require.NoError(t, err, "the gateway must send a keep-alive while the upstream is silent")
+			defer response.Body.Close()
+			require.Equal(t, http.StatusOK, response.StatusCode)
+			require.Equal(t, "text/event-stream", response.Header.Get("Content-Type"))
+			reader := bufio.NewReader(response.Body)
+			for range 2 {
+				line, readErr := reader.ReadString('\n')
+				require.NoError(t, readErr)
+				require.Equal(t, "\n", line, "the keep-alive must be a blank line, not an SSE comment")
+			}
+			releaseOnce.Do(func() { close(release) })
+			remaining, err := io.ReadAll(reader)
+			require.NoError(t, err)
+			require.Contains(t, string(remaining), chunk)
+			require.NotContains(t, string(remaining), ": PING")
+		})
+	}
 }
 
 func TestRelayKeepAlivePreservesValidationErrors(t *testing.T) {
